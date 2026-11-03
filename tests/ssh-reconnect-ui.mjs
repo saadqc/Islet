@@ -116,7 +116,7 @@ async function prepare(page) {
             error: {
               code: "REMOTE_SETUP_REQUIRED",
               message:
-                "The SSH helper for Islet 0.1.12 is not installed on fixture. Set up this version to reconnect.",
+                "The SSH helper for Islet 0.1.13 is not installed on fixture. Set up this version to reconnect.",
             },
           },
         });
@@ -136,7 +136,7 @@ async function prepare(page) {
       result = {
         hostId,
         target: "fixture",
-        version: "0.1.12",
+        version: "0.1.13",
         cachePath: "/home/fixture/.cache/islet",
         os: "Linux",
         arch: "x86_64",
@@ -345,7 +345,7 @@ try {
   );
   await page.getByRole("button", { name: "Set Up SSH Helper" }).first().click();
   const setup = page.getByRole("dialog", { name: "Set Up SSH Helper" });
-  await expect(setup).toContainText("/home/fixture/.cache/islet/0.1.12");
+  await expect(setup).toContainText("/home/fixture/.cache/islet/0.1.13");
   await setup.getByRole("button", { name: "Cancel", exact: true }).click();
   assert.equal(setups(), 0, "Closing setup must not install anything");
   await page.getByRole("button", { name: "Set Up SSH Helper" }).first().click();

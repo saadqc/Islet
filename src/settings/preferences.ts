@@ -15,6 +15,9 @@ export interface Preferences {
   wrap: boolean;
   markdownDefault: "preview" | "source";
   callerPanel: boolean;
+  searchScope: "workspace" | "current" | "openFiles" | "selected";
+  searchFiltersExpanded: boolean;
+  showHiddenFiles: boolean;
   folderOpenMode: "single" | "double";
   uiScale: number;
   interpreter: string;
@@ -33,6 +36,9 @@ export const defaults: Preferences = {
   wrap: false,
   markdownDefault: "preview",
   callerPanel: false,
+  searchScope: "workspace",
+  searchFiltersExpanded: true,
+  showHiddenFiles: false,
   folderOpenMode: "double",
   uiScale: 1,
   interpreter: "",
@@ -55,6 +61,13 @@ export function validatePreferences(value: Partial<Preferences>): Preferences {
           )
         : {},
     callerPanel: value.callerPanel === true,
+    searchScope: ["workspace", "current", "openFiles", "selected"].includes(
+      value.searchScope || "",
+    )
+      ? value.searchScope!
+      : "workspace",
+    searchFiltersExpanded: value.searchFiltersExpanded !== false,
+    showHiddenFiles: value.showHiddenFiles === true,
     folderOpenMode: value.folderOpenMode === "single" ? "single" : "double",
     fontSize: Math.max(9, Math.min(32, Number(value.fontSize) || 13)),
     lineHeight: Math.max(1.1, Math.min(2.5, Number(value.lineHeight) || 1.55)),

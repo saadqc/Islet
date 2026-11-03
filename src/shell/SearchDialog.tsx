@@ -1,11 +1,19 @@
 import { useEffect, useRef, useState } from "react";
-import { FolderOpen, Search, Square } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  FolderOpen,
+  Search,
+  Square,
+} from "lucide-react";
 import { Modal } from "./Modal";
 import { FileIcon } from "../icons/FileIcon";
 import { request, onHostEvent } from "../core/bridge";
 import { Root, isWithin, parseLocation } from "../workspaces/model";
 import { SearchService, type SearchOptions } from "../search/search";
 import { DocumentStore } from "../core/documents";
+import { ownerOf, type DocumentModel } from "../core/types";
+import type { Preferences } from "../settings/preferences";
 import {
   TransactionService,
   type EditTransaction,
@@ -16,6 +24,12 @@ export function SearchDialog({
   transactions,
   replace,
   initial,
+  currentDocument,
+  openDocumentIds,
+  searchScope,
+  filtersExpanded,
+  onSearchScopeChange,
+  onFiltersExpandedChange,
   onClose,
   onOpen,
   onPreview,
@@ -25,6 +39,12 @@ export function SearchDialog({
   transactions: TransactionService;
   replace: boolean;
   initial?: { root: Root; path: string };
+  currentDocument?: DocumentModel;
+  openDocumentIds: string[];
+  searchScope: Preferences["searchScope"];
+  filtersExpanded: boolean;
+  onSearchScopeChange: (scope: Preferences["searchScope"]) => void;
+  onFiltersExpandedChange: (expanded: boolean) => void;
   onClose: () => void;
   onOpen: (host: string, path: string, offset?: number) => void;
   onPreview: (tx: EditTransaction) => void;
@@ -33,7 +53,7 @@ export function SearchDialog({
     [replacement, setReplacement] = useState(""),
     [folder, setFolder] = useState(initial?.path || ""),
     [host, setHost] = useState(initial?.root.hostId || "local"),
-    [scope, setScope] = useState(initial ? "folder" : "workspace"),
+    [scope, setScope] = useState<string>(initial ? "folder" : searchScope),
     [regex, setRegex] = useState(false),
     [caseSensitive, setCase] = useState(false),
     [wholeWord, setWord] = useState(false),
@@ -50,9 +70,25 @@ export function SearchDialog({
     [browsing, setBrowsing] = useState(false),
     [folders, setFolders] = useState<any[]>([]);
   const service = useRef(new SearchService(documents, roots));
+  const fileWorker = useRef<
+    | {
+        worker: Worker;
+        reject: (error: Error) => void;
+      }
+    | undefined
+  >(undefined);
   service.current.roots = roots;
   const [selectedRoots, setSelectedRoots] = useState<string[]>(
     roots.map((r) => r.id),
+  );
+  const openDocuments = [...documents.documents.values()].filter(
+    (d) =>
+      openDocumentIds.includes(d.id) &&
+      !d.binary &&
+      ownerOf(roots, d.hostId, d.path),
+  );
+  const [selectedFiles, setSelectedFiles] = useState<string[]>(
+    currentDocument ? [currentDocument.id] : [],
   );
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [searchedOptions, setSearchedOptions] = useState<SearchOptions | null>(
@@ -61,9 +97,18 @@ export function SearchDialog({
   const current = useRef("");
   const queryVersion = useRef(0);
   const hosts = [...new Set(["local", ...roots.map((r) => r.hostId)])];
+  const fileScope = !folder && (scope === "current" || scope === "openFiles");
+  function cancelFileSearch() {
+    if (fileWorker.current) {
+      fileWorker.current.worker.terminate();
+      fileWorker.current.reject(new Error("Search cancelled."));
+      fileWorker.current = undefined;
+    }
+  }
   useEffect(
     () => () => {
       service.current.cancel();
+      cancelFileSearch();
     },
     [],
   );
@@ -138,6 +183,7 @@ export function SearchDialog({
   useEffect(() => {
     queryVersion.current++;
     service.current.cancel();
+    cancelFileSearch();
     setSearchedOptions(null);
     setResults([]);
     setStates([]);
@@ -158,6 +204,7 @@ export function SearchDialog({
     hidden,
     ignored,
     selectedRoots,
+    selectedFiles,
   ]);
   async function run() {
     const gen = ++queryVersion.current;
@@ -167,6 +214,98 @@ export function SearchDialog({
       return;
     }
     try {
+      if (fileScope) {
+        const chosen =
+          scope === "current"
+            ? currentDocument
+              ? [currentDocument]
+              : []
+            : openDocuments.filter((d) => selectedFiles.includes(d.id));
+        if (!chosen.length)
+          throw Error(
+            scope === "current"
+              ? "Open a text file in the workspace first."
+              : "Select at least one open file.",
+          );
+        if (chosen.some((d) => d.binary || !ownerOf(roots, d.hostId, d.path)))
+          throw Error(
+            "Select a text file inside an attached workspace folder.",
+          );
+        const snapshot = options();
+        setResults([]);
+        setStates([]);
+        setRunning(true);
+        const matches: any[] = [];
+        for (const doc of chosen) {
+          if (new TextEncoder().encode(doc.text).length > 5 * 1024 * 1024)
+            throw Error(
+              `Search incomplete: ${doc.path.split("/").pop()} exceeds 5 MB.`,
+            );
+          const version = doc.version;
+          const found = await new Promise<any[]>((resolve, reject) => {
+            const worker = new Worker(
+              new URL("../search/fileSearch.worker.ts", import.meta.url),
+              { type: "module" },
+            );
+            const timer = setTimeout(() => {
+              worker.terminate();
+              fileWorker.current = undefined;
+              reject(
+                new Error(
+                  "Search timed out in a file. Try a simpler expression.",
+                ),
+              );
+            }, 1500);
+            fileWorker.current = {
+              worker,
+              reject: (error) => {
+                clearTimeout(timer);
+                reject(error);
+              },
+            };
+            worker.onmessage = (event) => {
+              clearTimeout(timer);
+              worker.terminate();
+              fileWorker.current = undefined;
+              event.data.error
+                ? reject(new Error(event.data.error))
+                : resolve(event.data.results);
+            };
+            worker.onerror = () => {
+              clearTimeout(timer);
+              worker.terminate();
+              fileWorker.current = undefined;
+              reject(new Error("File search failed."));
+            };
+            worker.postMessage({
+              text: doc.text,
+              options: { ...snapshot, maxResults: 10001 - matches.length },
+            });
+          });
+          if (gen !== queryVersion.current) return;
+          if (doc.version !== version)
+            throw Error("A selected file changed during search. Search again.");
+          const root = ownerOf(roots, doc.hostId, doc.path)!;
+          matches.push(
+            ...found.map((m) => ({
+              ...m,
+              hostId: doc.hostId,
+              path: doc.path,
+              rootId: root.id,
+              version,
+              revision: doc.diskRevision,
+            })),
+          );
+          if (matches.length > 10000)
+            throw Error("Search incomplete: result limit reached.");
+        }
+        setResults(matches);
+        setSelected(new Set(matches.map((_, i) => i)));
+        setSearchedOptions(snapshot);
+        return;
+      }
+      if (!folder && scope === "selected" && !selectedRoots.length)
+        throw Error("Select at least one workspace root.");
       resolvedRoots();
       const snapshot = options();
       if (folder) {
@@ -293,86 +432,27 @@ export function SearchDialog({
             </label>
           )}
         </div>
-        <div className="input-row folder-row">
-          <label className="location-field">
-            Location
-            <select value={host} onChange={(e) => setHost(e.target.value)}>
-              {hosts.map((h) => (
-                <option key={h} value={h}>
-                  {h === "local" ? "Local" : h}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="folder-field">
-            Search in folder
-            <input
-              list="workspace-folders"
-              value={folder}
-              onChange={(e) => {
-                setFolder(e.target.value);
-                setScope(e.target.value ? "folder" : "workspace");
-              }}
-              placeholder="Blank searches the entire workspace"
-            />
-          </label>
-          <button onClick={() => void browse()}>
-            <FolderOpen size={15} />
-            Browse…
-          </button>
-        </div>
-        <datalist id="workspace-folders">
-          {roots
-            .filter((r) => r.hostId === host)
-            .map((r) => (
-              <option key={r.id} value={r.path} />
-            ))}
-          {suggestions.map((path) => (
-            <option key={path} value={path} />
-          ))}
-          {JSON.parse(sessionStorage.getItem("islet-recent-folders") || "[]")
-            .filter((item: any) => item.host === host)
-            .map((item: any) => (
-              <option key={item.folder} value={item.folder} />
-            ))}
-        </datalist>
-        {browsing && (
-          <div className="folder-picker">
-            <button
-              onClick={() => {
-                const parent = folder.slice(0, folder.lastIndexOf("/")) || "/";
-                setFolder(parent);
-                void browse(parent);
-              }}
-            >
-              Parent folder
-            </button>
-            {folders.map((f) => (
-              <button
-                key={f.path}
-                onClick={() => {
-                  setFolder(f.path);
-                  setScope("folder");
-                  setBrowsing(false);
-                }}
-              >
-                <FileIcon path={f.path} folder />
-                {f.name}
-              </button>
-            ))}
-          </div>
-        )}
         <div className="input-row">
           <label>
             Scope
             <select
+              aria-label="Scope"
               value={folder ? "folder" : scope}
               onChange={(e) => {
-                setScope(e.target.value);
-                if (e.target.value !== "folder") setFolder("");
+                const value = e.target.value;
+                setScope(value);
+                if (value !== "folder") setFolder("");
+                if (
+                  ["workspace", "current", "openFiles", "selected"].includes(
+                    value,
+                  )
+                )
+                  onSearchScopeChange(value as Preferences["searchScope"]);
               }}
             >
               <option value="workspace">Entire Workspace</option>
+              <option value="current">Current File</option>
+              <option value="openFiles">Selected Open Files</option>
               <option value="selected">Selected Roots</option>
               {folder && <option value="folder">Selected Folder</option>}
               {roots.map((r) => (
@@ -382,15 +462,33 @@ export function SearchDialog({
               ))}
             </select>
           </label>
-          <label>
-            File mask
-            <input
-              value={mask}
-              onChange={(e) => setMask(e.target.value)}
-              placeholder="*.py, *.{js,jsx}"
-            />
-          </label>
         </div>
+        {scope === "openFiles" && !folder && (
+          <div className="check-row" aria-label="Open files">
+            {openDocuments.map((d) => (
+              <label key={d.id} title={`${d.hostId}: ${d.path}`}>
+                <input
+                  type="checkbox"
+                  checked={selectedFiles.includes(d.id)}
+                  onChange={(e) =>
+                    setSelectedFiles((ids) =>
+                      e.target.checked
+                        ? [...ids, d.id]
+                        : ids.filter((id) => id !== d.id),
+                    )
+                  }
+                />
+                {d.path.split("/").pop()} ·{" "}
+                {ownerOf(roots, d.hostId, d.path)?.label}
+              </label>
+            ))}
+            {!openDocuments.length && (
+              <span className="muted">
+                No open text files in the workspace.
+              </span>
+            )}
+          </div>
+        )}
         {scope === "selected" && !folder && (
           <div className="check-row">
             {roots.map((root) => (
@@ -411,65 +509,180 @@ export function SearchDialog({
             ))}
           </div>
         )}
-        <div className="check-row">
-          <label>
-            <input
-              type="checkbox"
-              checked={caseSensitive}
-              onChange={(e) => setCase(e.target.checked)}
-            />
-            Match case
-          </label>
-          <label>
-            <input
-              type="checkbox"
-              checked={wholeWord}
-              onChange={(e) => setWord(e.target.checked)}
-            />
-            Whole words
-          </label>
-          <label>
-            <input
-              type="checkbox"
-              checked={regex}
-              onChange={(e) => setRegex(e.target.checked)}
-            />
-            Regex
-          </label>
-          <label>
-            <input
-              type="checkbox"
-              checked={hidden}
-              onChange={(e) => setHidden(e.target.checked)}
-            />
-            Hidden files
-          </label>
-          <label>
-            <input
-              type="checkbox"
-              checked={ignored}
-              onChange={(e) => setIgnored(e.target.checked)}
-            />
-            Ignored files
-          </label>
-        </div>
-        <div className="input-row">
-          <label>
-            Include folders
-            <input
-              value={include}
-              onChange={(e) => setInclude(e.target.value)}
-              placeholder="Optional semicolon-separated paths"
-            />
-          </label>
-          <label>
-            Exclude folders
-            <input
-              value={exclude}
-              onChange={(e) => setExclude(e.target.value)}
-              placeholder="Optional semicolon-separated paths"
-            />
-          </label>
+        <button
+          type="button"
+          className="search-filter-toggle"
+          aria-expanded={filtersExpanded}
+          aria-controls="search-filters"
+          onClick={() => onFiltersExpandedChange(!filtersExpanded)}
+        >
+          {filtersExpanded ? (
+            <ChevronDown size={15} />
+          ) : (
+            <ChevronRight size={15} />
+          )}{" "}
+          Search filters
+        </button>
+        <div
+          id="search-filters"
+          className="search-filters"
+          hidden={!filtersExpanded}
+        >
+          {!fileScope && (
+            <>
+              <div className="input-row folder-row">
+                <label className="location-field">
+                  Location
+                  <select
+                    value={host}
+                    onChange={(e) => setHost(e.target.value)}
+                  >
+                    {hosts.map((h) => (
+                      <option key={h} value={h}>
+                        {h === "local" ? "Local" : h}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="folder-field">
+                  Search in folder
+                  <input
+                    list="workspace-folders"
+                    value={folder}
+                    onChange={(e) => {
+                      setFolder(e.target.value);
+                      setScope(e.target.value ? "folder" : "workspace");
+                    }}
+                    placeholder="Blank searches the entire workspace"
+                  />
+                </label>
+                <button onClick={() => void browse()}>
+                  <FolderOpen size={15} />
+                  Browse…
+                </button>
+              </div>
+              <datalist id="workspace-folders">
+                {roots
+                  .filter((r) => r.hostId === host)
+                  .map((r) => (
+                    <option key={r.id} value={r.path} />
+                  ))}
+                {suggestions.map((path) => (
+                  <option key={path} value={path} />
+                ))}
+                {JSON.parse(
+                  sessionStorage.getItem("islet-recent-folders") || "[]",
+                )
+                  .filter((item: any) => item.host === host)
+                  .map((item: any) => (
+                    <option key={item.folder} value={item.folder} />
+                  ))}
+              </datalist>
+              {browsing && (
+                <div className="folder-picker">
+                  <button
+                    onClick={() => {
+                      const parent =
+                        folder.slice(0, folder.lastIndexOf("/")) || "/";
+                      setFolder(parent);
+                      void browse(parent);
+                    }}
+                  >
+                    Parent folder
+                  </button>
+                  {folders.map((f) => (
+                    <button
+                      key={f.path}
+                      onClick={() => {
+                        setFolder(f.path);
+                        setScope("folder");
+                        setBrowsing(false);
+                      }}
+                    >
+                      <FileIcon path={f.path} folder />
+                      {f.name}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <div className="input-row">
+                <label>
+                  File mask
+                  <input
+                    value={mask}
+                    onChange={(e) => setMask(e.target.value)}
+                    placeholder="*.py, *.{js,jsx}"
+                  />
+                </label>
+              </div>
+            </>
+          )}
+          <div className="check-row">
+            <label>
+              <input
+                type="checkbox"
+                checked={caseSensitive}
+                onChange={(e) => setCase(e.target.checked)}
+              />
+              Match case
+            </label>
+            <label>
+              <input
+                type="checkbox"
+                checked={wholeWord}
+                onChange={(e) => setWord(e.target.checked)}
+              />
+              Whole words
+            </label>
+            <label>
+              <input
+                type="checkbox"
+                checked={regex}
+                onChange={(e) => setRegex(e.target.checked)}
+              />
+              Regex
+            </label>
+            {!fileScope && (
+              <label>
+                <input
+                  type="checkbox"
+                  checked={hidden}
+                  onChange={(e) => setHidden(e.target.checked)}
+                />
+                Hidden files
+              </label>
+            )}
+            {!fileScope && (
+              <label>
+                <input
+                  type="checkbox"
+                  checked={ignored}
+                  onChange={(e) => setIgnored(e.target.checked)}
+                />
+                Ignored files
+              </label>
+            )}
+          </div>
+          {!fileScope && (
+            <div className="input-row">
+              <label>
+                Include folders
+                <input
+                  value={include}
+                  onChange={(e) => setInclude(e.target.value)}
+                  placeholder="Optional semicolon-separated paths"
+                />
+              </label>
+              <label>
+                Exclude folders
+                <input
+                  value={exclude}
+                  onChange={(e) => setExclude(e.target.value)}
+                  placeholder="Optional semicolon-separated paths"
+                />
+              </label>
+            </div>
+          )}
         </div>
         <div className="search-actions">
           <span>
@@ -478,7 +691,13 @@ export function SearchDialog({
               : "Scope: " +
                 (scope === "workspace"
                   ? "Entire Workspace"
-                  : roots.find((r) => r.id === scope)?.label)}
+                  : scope === "current"
+                    ? `Current File · ${currentDocument?.path.split("/").pop() || "No file"}`
+                    : scope === "openFiles"
+                      ? `${selectedFiles.length} selected open files`
+                      : scope === "selected"
+                        ? `${selectedRoots.length} selected roots`
+                        : roots.find((r) => r.id === scope)?.label)}
           </span>
           <button className="primary" onClick={run} disabled={running}>
             <Search size={14} />
@@ -489,6 +708,7 @@ export function SearchDialog({
               onClick={() => {
                 queryVersion.current++;
                 service.current.cancel();
+                cancelFileSearch();
                 setRunning(false);
                 setError("Search cancelled. Results may be incomplete.");
               }}

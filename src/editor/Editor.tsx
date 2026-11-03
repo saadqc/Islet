@@ -1,4 +1,5 @@
 import { fileSearch, replaceMode } from "./SearchDock";
+import { indentGuides } from "./indentGuides";
 import { readText, writeText } from "../core/clipboard";
 import { renderHover } from "./hover";
 import { minimalEdits } from "../core/edits";
@@ -303,6 +304,14 @@ function theme(settings: EditorSettings = {}) {
           caretColor: dark ? "#BCBEC4" : "#080808",
         },
         ".cm-line": { padding: "0 14px 0 6px" },
+        ".cm-indent-guides": {
+          backgroundImage: `repeating-linear-gradient(to right, ${dark ? "#44464c" : "#dfe1e5"} 0, ${dark ? "#44464c" : "#dfe1e5"} 1px, transparent 1px, transparent ${settings.tabSize || 4}ch)`,
+          backgroundSize: "var(--islet-indent-width) 100%",
+          backgroundRepeat: "no-repeat",
+          backgroundOrigin: "content-box",
+          backgroundClip: "content-box",
+        },
+
         ".cm-gutters": {
           backgroundColor: dark ? "#191A1C" : "#FFFFFF",
           color: dark ? "#4B5059" : "#AEB3C2",
@@ -830,6 +839,7 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(
           lineNumbers(),
           highlightActiveLine(),
           highlightActiveLineGutter(),
+          indentGuides,
           indentOnInput(),
           bracketMatching(),
           closeBrackets(),

@@ -19,6 +19,7 @@ import {
   Pin,
   GitBranch,
   RefreshCw,
+  Eye,
 } from "lucide-react";
 import { request, onHostEvent } from "./core/bridge";
 import { FileIcon } from "./icons/FileIcon";
@@ -34,7 +35,11 @@ import {
   TransactionService,
   type EditTransaction,
 } from "./refactoring/transactions";
-import { LanguageManager, type LanguageLocation } from "./languages/client";
+import {
+  LanguageManager,
+  languageFor,
+  type LanguageLocation,
+} from "./languages/client";
 import { NavigationHistory } from "./navigation/history";
 import { BookmarkStore } from "./navigation/bookmarks";
 import { Editor, migrateEditorState, type EditorHandle } from "./editor/Editor";
@@ -2052,6 +2057,24 @@ export default function App() {
                 <Search size={14} />
               </button>
               <button
+                className={`icon small ${settings.showHiddenFiles ? "active" : ""}`}
+                title={
+                  settings.showHiddenFiles
+                    ? "Hide hidden files"
+                    : "Show hidden files"
+                }
+                aria-label="Show hidden files"
+                aria-pressed={settings.showHiddenFiles}
+                onClick={() =>
+                  setSettings((previous) => ({
+                    ...previous,
+                    showHiddenFiles: !previous.showHiddenFiles,
+                  }))
+                }
+              >
+                <Eye size={15} />
+              </button>
+              <button
                 className="icon small"
                 title="Add Project/Folder"
                 onClick={() => setModal("add")}
@@ -2061,6 +2084,7 @@ export default function App() {
             </div>
             <ProjectTree
               roots={roots}
+              showHiddenFiles={settings.showHiddenFiles}
               selected={
                 treeSelection
                   ? treeSelection.hostId + ":" + treeSelection.path
@@ -2390,7 +2414,7 @@ export default function App() {
                         ? "Image"
                         : syntaxName(doc.path, doc.text)}
                 </span>
-                {!doc.image && !doc.spreadsheet && !doc.docx && (
+                {languageFor(doc.path) && !doc.binary && (
                   <button
                     className="icon"
                     title="Toggle caller panel"
@@ -2452,6 +2476,7 @@ export default function App() {
                 </div>
               )}
               {settings.callerPanel &&
+                languageFor(doc.path) &&
                 !doc.image &&
                 !doc.spreadsheet &&
                 !doc.docx &&
@@ -2825,6 +2850,16 @@ export default function App() {
           transactions={transactions}
           replace={modal === "replace-files"}
           initial={searchScope}
+          currentDocument={doc}
+          openDocumentIds={tabs}
+          searchScope={settings.searchScope}
+          filtersExpanded={settings.searchFiltersExpanded}
+          onSearchScopeChange={(searchScope) =>
+            setSettings((previous) => ({ ...previous, searchScope }))
+          }
+          onFiltersExpandedChange={(searchFiltersExpanded) =>
+            setSettings((previous) => ({ ...previous, searchFiltersExpanded }))
+          }
           onClose={() => setModal(null)}
           onOpen={(h, p, at) => void open(h, p, false, at, true)}
           onPreview={(preview) => {

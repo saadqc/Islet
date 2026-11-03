@@ -656,6 +656,20 @@ input[type="checkbox"] {
 .folder-row button {
   height: 30px;
 }
+.search-filter-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  align-self: flex-start;
+}
+.search-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.search-filters[hidden] {
+  display: none;
+}
 .search-actions {
   display: flex;
   align-items: center;

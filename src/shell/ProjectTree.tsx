@@ -18,6 +18,7 @@ function Node({
   selected,
   folder = true,
   folderOpenMode,
+  showHiddenFiles,
   onSelect,
   onDropItems,
   onCopy,
@@ -46,6 +47,7 @@ function Node({
   onReconnect?: (hostId: string) => Promise<void>;
   onSetup?: (hostId: string) => void;
   folderOpenMode: "single" | "double";
+  showHiddenFiles: boolean;
   onSelect: (root: Root, path: string, folder: boolean) => void;
 }) {
   const [hover, setHover] = useState(false);
@@ -69,6 +71,8 @@ function Node({
       const next = await request<Entry[]>("fs.list", {
         hostId: root.hostId,
         path,
+        hidden: showHiddenFiles,
+        ignored: showHiddenFiles,
       });
       if (version !== loadVersion.current) return;
       setEntries(next);
@@ -88,7 +92,7 @@ function Node({
     return () => {
       loadVersion.current++;
     };
-  }, [expanded, path, root]);
+  }, [expanded, path, root, showHiddenFiles]);
   const connecting = root.state === "connecting";
   const disconnected =
     root.hostId !== "local" &&
@@ -266,12 +270,13 @@ function Node({
                 (e) =>
                   ![
                     "node_modules",
-                    ".git",
-                    ".venv",
                     "venv",
                     "__pycache__",
                     "target",
-                  ].includes(e.name),
+                    "dist",
+                    "build",
+                  ].includes(e.name) &&
+                  (showHiddenFiles || !e.name.startsWith(".")),
               )
               .sort(
                 (a, b) =>
@@ -290,6 +295,7 @@ function Node({
                   onMenu={onMenu}
                   selected={selected}
                   folderOpenMode={folderOpenMode}
+                  showHiddenFiles={showHiddenFiles}
                   onSelect={onSelect}
                   onDropItems={onDropItems}
                   onCopy={onCopy}
@@ -311,6 +317,7 @@ export function ProjectTree({
   onMenu,
   selected,
   folderOpenMode = "double",
+  showHiddenFiles = false,
   onSelect = () => {},
   onDropItems,
   onCopy,
@@ -329,6 +336,7 @@ export function ProjectTree({
   ) => void;
   selected?: string;
   folderOpenMode?: "single" | "double";
+  showHiddenFiles?: boolean;
   onDropItems?: (sources: FileItem[], target: FileItem) => void;
   onCopy?: (item: FileItem) => void;
   onPaste?: (target: FileItem) => void;
@@ -351,6 +359,7 @@ export function ProjectTree({
               onMenu={onMenu}
               selected={selected}
               folderOpenMode={folderOpenMode}
+              showHiddenFiles={showHiddenFiles}
               onSelect={onSelect}
               onDropItems={onDropItems}
               onCopy={onCopy}

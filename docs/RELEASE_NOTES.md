@@ -1,9 +1,8 @@
-Islet 0.1.12 fixes text paste, checkbox alignment and SSH helper recovery.
+Islet 0.1.13 makes code structure and workspace navigation easier to see.
 
-- Fixed the text-paste permission error on macOS. Standard copy/cut/paste shortcuts use native clipboard events; text-editor context-menu commands and spreadsheet paste use the desktop clipboard bridge. Cut preserves the selected text if copying fails.
-- Fixed Updates settings checkboxes appearing above their labels. Checkbox labels stay inline, including at narrow window widths and in both themes.
-- SSH connections detect missing or incomplete versioned helpers before launching them. The folder now offers Set Up SSH Helper, with an Install and Reconnect action and retryable errors. SSH folder context menus also offer Set Up / Upgrade SSH Helper. Installation requires explicit approval and preserves unsaved buffers.
+- Added subtle indentation guides for nested code in light and dark themes.
+- The caller panel appears only for Python and JavaScript/TypeScript files.
+- Find and Replace in Files can search the current file, selected open files, selected roots, a folder, or the entire workspace. The selected scope and the collapsed state of search filters are remembered. Searches of open files include unsaved edits.
+- Added a Project explorer button to show or hide dotfiles and hidden folders, including `.env`, `.git`, and `.venv`. The choice is remembered.
 
-Everything continues to run locally without a vendor service. DOCX is supported; legacy DOC remains unsupported, and advanced Office formatting is not guaranteed to round trip losslessly.
-
-Install using the Apple silicon DMG or Check for Updates. macOS 13.5 or newer is required. The preview is ad-hoc signed and **not notarized**; automatic-update archives have independent cryptographic signatures. Source archives and dependency notices accompany the AGPLv3 release.
+Install using the Apple silicon DMG or Check for Updates. macOS 13.5 or newer is required. The preview is ad-hoc signed and **not notarized**; automatic-update archives have independent cryptographic signatures. SSH workspaces may require the matching helper version using Set Up SSH Helper. Source archives and dependency notices accompany the AGPLv3 release.
