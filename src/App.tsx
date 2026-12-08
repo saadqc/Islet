@@ -111,6 +111,7 @@ type MenuItem = {
   disabled?: string;
   separator?: boolean;
 };
+type CloseMode = "clean" | "recovery" | "save";
 export default function App() {
   const [tick, setTick] = useState(0),
     [recents, setRecents] = useState<RecentProject[]>([]),
@@ -211,7 +212,13 @@ export default function App() {
   const menuOrigin = useRef<LocationSnapshot | undefined>(undefined);
   const windowId = useRef("main"),
     allowClose = useRef(false),
-    persistRef = useRef<() => Promise<any>>(async () => {});
+    sessionHydrated = useRef(false),
+    persistRef = useRef<() => Promise<void>>(async () => {});
+  const closeAttempt = useRef<
+    { cancelled: boolean; finishing: boolean } | undefined
+  >(undefined);
+  const [closeMode, setCloseMode] = useState<CloseMode>();
+  const [closeError, setCloseError] = useState("");
   const docxEditor = useRef<DocxHandle>(null);
   const spreadsheet = useRef<SpreadsheetHandle>(null);
   const editor = useRef<EditorHandle>(null),
@@ -222,6 +229,7 @@ export default function App() {
       { documentId: string; version: number; offset: number } | undefined
     >(undefined);
   persistRef.current = async () => {
+    const canReplacePointer = sessionHydrated.current;
     await documents.flush();
     const snapshot = {
       schemaVersion: 1,
@@ -238,14 +246,12 @@ export default function App() {
       sourceScroll,
     };
     const value = JSON.parse(JSON.stringify(snapshot)) as typeof snapshot;
+    const dirtyCount = value.documents.filter((d) => d.dirty).length;
+    if (!canReplacePointer && !dirtyCount) return;
     const key = recoveryKey.current,
       ownerWindow = windowId.current;
     const write = async () => {
       await request("session.save", { key, value });
-      await request("session.save", {
-        key: "window:" + ownerWindow,
-        value: { key },
-      });
       await request("session.register", {
         entry: {
           key,
@@ -254,9 +260,14 @@ export default function App() {
           workspaceIdentity,
           name: workspaceName,
           updated: Date.now(),
-          dirtyCount: value.documents.filter((d) => d.dirty).length,
+          dirtyCount,
         },
       });
+      if (canReplacePointer)
+        await request("session.save", {
+          key: "window:" + ownerWindow,
+          value: { key },
+        });
     };
     const pending = persistenceQueue.current.catch(() => {}).then(write);
     persistenceQueue.current = pending;
@@ -386,6 +397,9 @@ export default function App() {
                 .length,
             },
           });
+        sessionHydrated.current = !pointer?.key || !!session;
+        if (!sessionHydrated.current)
+          fail(new Error("The previous workspace recovery is unavailable."));
         const args = new URLSearchParams(window.location.search).getAll("root");
         for (const path of args) await addRoot(path);
         await request("app.registerWindow", {
@@ -454,24 +468,14 @@ export default function App() {
     let disposed = false;
     void import("@tauri-apps/api/window").then(async ({ getCurrentWindow }) => {
       const native = getCurrentWindow();
-      const cleanup = await native.onCloseRequested(async (event) => {
-        if (updates.frozenRef.current) {
-          event.preventDefault();
-          return;
-        }
-        if (allowClose.current) return;
+      const cleanup = await native.onCloseRequested((event) => {
         event.preventDefault();
-        if ([...documents.documents.values()].some((d) => d.dirty)) {
-          setModal("close-window");
+        if (allowClose.current) return;
+        if (closeAttempt.current) {
+          if (closeAttempt.current.cancelled) setModal("close-window");
           return;
         }
-        try {
-          await persistRef.current();
-          allowClose.current = true;
-          await native.close();
-        } catch (e) {
-          fail(e);
-        }
+        void closeNative("clean");
       });
       if (disposed) cleanup();
       else off = cleanup;
@@ -481,15 +485,91 @@ export default function App() {
       off?.();
     };
   }, []);
-  async function closeNative(saveChanges: boolean) {
+  function cancelWindowClose() {
+    const attempt = closeAttempt.current;
+    if (attempt?.finishing) return;
+    if (attempt) attempt.cancelled = true;
+    setModal(null);
+  }
+  async function closeNative(mode: CloseMode) {
+    if (closeAttempt.current || updates.frozenRef.current) return;
+    const attempt = { cancelled: false, finishing: false };
+    closeAttempt.current = attempt;
+    setCloseMode(mode);
+    setCloseError("");
+    let showWindow: (() => Promise<void>) | undefined;
     try {
-      if (saveChanges) await saveAll();
-      await persistRef.current();
-      allowClose.current = true;
       const { getCurrentWindow } = await import("@tauri-apps/api/window");
-      await getCurrentWindow().close();
+      const native = getCurrentWindow();
+      const changedDocuments = () =>
+        [...documents.documents.values()].filter((document) => document.dirty);
+      spreadsheet.current?.commit();
+      await documents.flush();
+      if (mode === "clean" && changedDocuments().length) {
+        setModal("close-window");
+        return;
+      }
+      if (mode === "save") {
+        await saveAll();
+        if (attempt.cancelled) return;
+        if (changedDocuments().length)
+          throw new Error(
+            "Some files changed during the save. Review and try again.",
+          );
+      }
+      if (attempt.cancelled) return;
+      const savedVersions = new Map(
+        changedDocuments().map(({ id, version }) => [id, version]),
+      );
+      if (mode === "clean") {
+        // Clean files are already on disk. Let workspace metadata save when
+        // available, but a disconnected or stalled helper must not trap the window.
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            persistRef.current().catch(() => {}),
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, 1500);
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+      } else {
+        await persistRef.current();
+      }
+      if (attempt.cancelled) return;
+      spreadsheet.current?.commit();
+      await documents.flush();
+      if (attempt.cancelled || updates.frozenRef.current) return;
+      const changed = changedDocuments();
+      if (changed.length && mode === "clean") {
+        setModal("close-window");
+        return;
+      }
+      if (changed.some(({ id, version }) => savedVersions.get(id) !== version))
+        throw new Error(
+          "Some files changed during closing. Review and try again.",
+        );
+
+      attempt.finishing = true;
+      allowClose.current = true;
+      if (isMac()) {
+        // WKWebView must outlive its pending window-inset work. See wry#1730.
+        await native.hide();
+        showWindow = () => native.show();
+        await new Promise<void>((resolve) => setTimeout(resolve, 200));
+      }
+      await native.destroy();
     } catch (e) {
-      fail(e);
+      allowClose.current = false;
+      await showWindow?.().catch(() => {});
+      if (mode === "clean") fail(e);
+      else if (!attempt.cancelled)
+        setCloseError(e instanceof Error ? e.message : String(e));
+    } finally {
+      closeAttempt.current = undefined;
+      setCloseMode(undefined);
     }
   }
   useEffect(() => {
@@ -1268,8 +1348,8 @@ export default function App() {
     await request("journal.save", { key: journal.id, value: journal });
     for (const file of journal.files) {
       try {
-        await documents.save(file.documentId);
-        file.state = "saved";
+        const outcome = await documents.save(file.documentId);
+        file.state = outcome.state;
       } catch (e) {
         file.state =
           documents.require(file.documentId).saveState || "uncertain";
@@ -1885,7 +1965,7 @@ export default function App() {
   const statuses = [...languages.sessions.values()];
   return (
     <div
-      className={`app ${dark ? "dark" : "light"} ${settings.compact ? "compact" : ""}${gitReview ? " git-review-open" : ""}`}
+      className={`app ${dark ? "dark" : "light"} ${settings.compact ? "compact" : ""}${gitReview ? " git-review-open" : ""}${isMac() && (window as any).__TAURI_INTERNALS__ ? " native-macos-chrome" : ""}`}
       style={{ "--ui-scale": settings.uiScale } as React.CSSProperties}
     >
       {gitReview && (
@@ -3409,20 +3489,38 @@ export default function App() {
         />
       )}
       {modal === "close-window" && (
-        <Modal title="Close Workspace" onClose={() => setModal(null)}>
+        <Modal title="Close Workspace" onClose={cancelWindowClose}>
           <div className="dialog-body">
             <p>
               This workspace has unsaved files. Save them or retain recovery
               buffers before closing.
             </p>
+            {closeMode && (
+              <p role="status">
+                {closeMode === "save"
+                  ? "Saving changed files…"
+                  : closeMode === "recovery"
+                    ? "Writing recovery buffers…"
+                    : "Checking for unsaved changes…"}
+              </p>
+            )}
+            {closeError && (
+              <p className="inline-error" role="alert">
+                {closeError}
+              </p>
+            )}
             <footer>
-              <button onClick={() => setModal(null)}>Cancel</button>
-              <button onClick={() => void closeNative(false)}>
+              <button onClick={cancelWindowClose}>Cancel</button>
+              <button
+                disabled={!!closeMode}
+                onClick={() => void closeNative("recovery")}
+              >
                 Keep Recovery and Close
               </button>
               <button
                 className="primary"
-                onClick={() => void closeNative(true)}
+                disabled={!!closeMode}
+                onClick={() => void closeNative("save")}
               >
                 Save All and Close
               </button>

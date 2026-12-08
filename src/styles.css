@@ -99,6 +99,9 @@ select:focus {
   border-bottom: 1px solid var(--border);
   user-select: none;
 }
+.app.native-macos-chrome > .titlebar {
+  padding-inline-start: 12px;
+}
 .brand {
   font-size: 13px;
 }

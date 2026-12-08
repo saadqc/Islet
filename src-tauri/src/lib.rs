@@ -3,28 +3,100 @@ use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Write},
     path::PathBuf,
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{Emitter, Manager};
-use tokio::sync::oneshot;
+use tokio::{
+    sync::{mpsc, oneshot},
+    time,
+};
 mod desktop;
 #[cfg(target_os = "macos")]
 mod dock;
 mod file_clipboard;
+#[cfg(target_os = "macos")]
+mod mac_window;
 mod recent;
 mod updater;
 
 type Reply = Result<Value, String>;
 const HOST_DISCONNECTED: &str = "{\"code\":\"HOST_DISCONNECTED\",\"message\":\"Islet's file service stopped. Copy any unsaved changes, then reopen Islet to reconnect.\"}";
+const HOST_TIMEOUT: &str =
+    "{\"code\":\"HOST_TIMEOUT\",\"message\":\"The host operation timed out.\"}";
+const HOST_REQUEST_QUEUE_SIZE: usize = 16;
+type PendingRequests = Mutex<Option<HashMap<u64, oneshot::Sender<Reply>>>>;
+
+enum HostWrite {
+    Request {
+        id: u64,
+        line: String,
+        deadline: time::Instant,
+    },
+    Shutdown,
+}
+
+struct PendingRequest<'a> {
+    requests: &'a PendingRequests,
+    id: u64,
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        if let Some(waiters) = self.requests.lock().unwrap().as_mut() {
+            waiters.remove(&self.id);
+        }
+    }
+}
+
+fn disconnect_waiters(pending: &PendingRequests) {
+    let waiters = pending.lock().unwrap().take();
+    for (_, waiter) in waiters.into_iter().flatten() {
+        let _ = waiter.send(Err(HOST_DISCONNECTED.into()));
+    }
+}
+
+fn write_host_requests(
+    mut input: impl Write,
+    mut queue: mpsc::Receiver<HostWrite>,
+    pending: &PendingRequests,
+) {
+    while let Some(message) = queue.blocking_recv() {
+        let line = match message {
+            HostWrite::Request { id, line, deadline } => {
+                // An expired or abandoned request can be skipped before the first byte is sent.
+                if deadline <= time::Instant::now()
+                    || !pending
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|waiters| waiters.contains_key(&id))
+                {
+                    continue;
+                }
+                line
+            }
+            HostWrite::Shutdown => "{\"id\":0,\"operation\":\"app.close\",\"payload\":{}}\n".into(),
+        };
+        if input
+            .write_all(line.as_bytes())
+            .and_then(|_| input.flush())
+            .is_err()
+        {
+            break;
+        }
+    }
+    disconnect_waiters(pending);
+}
+
 struct HostState {
-    input: Mutex<ChildStdin>,
+    input: mpsc::Sender<HostWrite>,
     child: Mutex<Child>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>>,
+    pending: Arc<PendingRequests>,
     next: AtomicU64,
     initial_args: Vec<String>,
 }
@@ -84,8 +156,13 @@ impl HostState {
             .map_err(|e| format!("Could not start the Islet file host: {e}"))?;
         let input = child.stdin.take().ok_or("Host input unavailable")?;
         let stdout = child.stdout.take().ok_or("Host output unavailable")?;
-        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending = Arc::new(Mutex::new(Some(HashMap::new())));
+        let writer_pending = pending.clone();
+        let (input_sender, input_queue) = mpsc::channel(HOST_REQUEST_QUEUE_SIZE);
+        std::thread::Builder::new()
+            .name("islet-host-writer".into())
+            .spawn(move || write_host_requests(input, input_queue, &writer_pending))
+            .map_err(|e| format!("Could not start the Islet file host writer: {e}"))?;
         let reader_pending = pending.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
@@ -97,7 +174,12 @@ impl HostState {
                     let payload = message.get("payload").cloned().unwrap_or(Value::Null);
                     let _ = app.emit(event, payload);
                 } else if let Some(id) = message.get("id").and_then(Value::as_u64) {
-                    if let Some(waiter) = reader_pending.lock().unwrap().remove(&id) {
+                    let waiter = reader_pending
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .and_then(|waiters| waiters.remove(&id));
+                    if let Some(waiter) = waiter {
                         let result = if let Some(error) = message.get("error") {
                             Err(error.to_string())
                         } else {
@@ -107,12 +189,10 @@ impl HostState {
                     }
                 }
             }
-            for (_, waiter) in reader_pending.lock().unwrap().drain() {
-                let _ = waiter.send(Err(HOST_DISCONNECTED.into()));
-            }
+            disconnect_waiters(&reader_pending);
         });
         Ok(Self {
-            input: Mutex::new(input),
+            input: input_sender,
             child: Mutex::new(child),
             pending,
             next: AtomicU64::new(1),
@@ -120,28 +200,58 @@ impl HostState {
         })
     }
     async fn request(&self, operation: String, payload: Value) -> Reply {
+        self.request_before(
+            operation,
+            payload,
+            time::Instant::now() + Duration::from_secs(190),
+        )
+        .await
+    }
+
+    async fn request_before(
+        &self,
+        operation: String,
+        payload: Value,
+        deadline: time::Instant,
+    ) -> Reply {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
-        let line = json!({"id":id,"operation":operation,"payload":payload}).to_string() + "\n";
-        let written = {
-            let mut input = self.input.lock().unwrap();
-            input.write_all(line.as_bytes()).and_then(|_| input.flush())
+        let (tx, mut rx) = oneshot::channel();
+        self.pending
+            .lock()
+            .unwrap()
+            .as_mut()
+            .ok_or(HOST_DISCONNECTED)?
+            .insert(id, tx);
+        let _pending = PendingRequest {
+            requests: &self.pending,
+            id,
         };
-        if written.is_err() {
-            self.pending.lock().unwrap().remove(&id);
-            return Err(HOST_DISCONNECTED.into());
-        }
-        match tokio::time::timeout(Duration::from_secs(190), rx).await {
-            Ok(Ok(value)) => value,
-            Ok(Err(_)) => Err(HOST_DISCONNECTED.into()),
-            Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
-                Err(
-                    "{\"code\":\"HOST_TIMEOUT\",\"message\":\"The host operation timed out.\"}"
-                        .into(),
-                )
+        time::timeout_at(deadline, async {
+            let slot = tokio::select! {
+                receipt = &mut rx => return receipt.unwrap_or_else(|_| Err(HOST_DISCONNECTED.into())),
+                slot = self.input.reserve() => slot.map_err(|_| HOST_DISCONNECTED.to_owned())?,
+            };
+            let line = json!({"id":id,"operation":operation,"payload":payload}).to_string() + "\n";
+            slot.send(HostWrite::Request { id, line, deadline });
+            rx.await.unwrap_or_else(|_| Err(HOST_DISCONNECTED.into()))
+        })
+        .await
+        .unwrap_or_else(|_| Err(HOST_TIMEOUT.into()))
+    }
+
+    fn shutdown(&self, grace: Duration) {
+        let _ = self.input.try_send(HostWrite::Shutdown);
+        let deadline = Instant::now() + grace;
+        let Ok(mut child) = self.child.try_lock() else {
+            return;
+        };
+        while let Ok(None) = child.try_wait() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let _ = child.kill();
+                return;
             }
+            std::thread::sleep(remaining.min(Duration::from_millis(100)));
         }
     }
 }
@@ -337,12 +447,19 @@ async fn new_window(app: &tauri::AppHandle) -> Result<String, String> {
             .as_nanos(),
         state.next.fetch_add(1, Ordering::Relaxed)
     );
-    tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::App("index.html".into()))
-        .title("Islet")
-        .inner_size(1280.0, 820.0)
-        .min_inner_size(700.0, 450.0)
-        .build()
-        .map_err(|e| e.to_string())?;
+    let builder =
+        tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::App("index.html".into()))
+            .title("Islet")
+            .inner_size(1280.0, 820.0)
+            .min_inner_size(700.0, 450.0);
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .title_bar_style(tauri::TitleBarStyle::Transparent)
+        .hidden_title(true)
+        .visible(false);
+    let window = builder.build().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    mac_window::show(&window).map_err(|e| e.to_string())?;
     state
         .request("app.reserveWindow".into(), json!({"windowId":label}))
         .await?;
@@ -389,6 +506,12 @@ pub fn run() {
             }
             let state = HostState::start(app.handle().clone()).map_err(std::io::Error::other)?;
             app.manage(state);
+            if let Some(window) = app.get_webview_window("main") {
+                #[cfg(target_os = "macos")]
+                mac_window::show(&window)?;
+                #[cfg(not(target_os = "macos"))]
+                window.show()?;
+            }
             updater::start(app.handle());
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -436,20 +559,100 @@ pub fn run() {
             }
             if let tauri::RunEvent::Exit = event {
                 if let Some(state) = app.try_state::<HostState>() {
-                    let _ = state
-                        .input
-                        .lock()
-                        .unwrap()
-                        .write_all(b"{\"id\":0,\"operation\":\"app.close\",\"payload\":{}}\n");
-                    let mut child = state.child.lock().unwrap();
-                    for _ in 0..30 {
-                        if child.try_wait().ok().flatten().is_some() {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                    let _ = child.kill();
+                    state.shutdown(Duration::from_secs(3));
                 }
             }
         });
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::process::ChildStdin;
+
+    fn idle_helper(capacity: usize) -> (HostState, ChildStdin, mpsc::Receiver<HostWrite>) {
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let (input, queue) = mpsc::channel(capacity);
+        (
+            HostState {
+                input,
+                child: Mutex::new(child),
+                pending: Arc::new(Mutex::new(Some(HashMap::new()))),
+                next: AtomicU64::new(1),
+                initial_args: Vec::new(),
+            },
+            stdin,
+            queue,
+        )
+    }
+
+    #[tokio::test]
+    async fn queued_requests_expire_or_cancel_before_the_writer_can_send_them() {
+        let (state, _stdin, queue) = idle_helper(2);
+        let deadline = time::Instant::now() + Duration::from_millis(50);
+        let (queued, canceled, waiting) = tokio::join!(
+            state.request_before("queued".into(), Value::Null, deadline),
+            time::timeout(
+                Duration::from_millis(10),
+                state.request("canceled".into(), Value::Null)
+            ),
+            state.request_before("waiting".into(), Value::Null, deadline),
+        );
+        let HostState {
+            input,
+            pending,
+            child,
+            ..
+        } = state;
+        let mut child = child.into_inner().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(queued.unwrap_err(), HOST_TIMEOUT);
+        assert_eq!(waiting.unwrap_err(), HOST_TIMEOUT);
+        assert!(canceled.is_err());
+        assert_eq!(
+            input.capacity(),
+            0,
+            "both initial requests entered the writer queue"
+        );
+        assert!(pending.lock().unwrap().as_ref().unwrap().is_empty());
+        drop(input);
+        let bytes = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            write_host_requests(&mut bytes, queue, &pending);
+            bytes
+        })
+        .join()
+        .unwrap();
+        assert!(
+            bytes.is_empty(),
+            "expired or canceled request reached the helper"
+        );
+    }
+
+    #[tokio::test]
+    async fn full_helper_pipe_does_not_prevent_request_timeout_or_shutdown() {
+        let (state, stdin, queue) = idle_helper(1);
+        let pending = state.pending.clone();
+        let writer = std::thread::spawn(move || write_host_requests(stdin, queue, &pending));
+        let result = state
+            .request_before(
+                "large".into(),
+                Value::String("x".repeat(4 * 1024 * 1024)),
+                time::Instant::now() + Duration::from_millis(500),
+            )
+            .await;
+        let start = Instant::now();
+        state.shutdown(Duration::from_millis(100));
+        let status = state.child.lock().unwrap().wait().unwrap();
+        writer.join().unwrap();
+        assert_eq!(result.unwrap_err(), HOST_TIMEOUT);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(!status.success());
+    }
 }
