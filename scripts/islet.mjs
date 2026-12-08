@@ -46,7 +46,55 @@ function parseRoot(input, cwd) {
   };
 }
 const rootKey = (root) => JSON.stringify([root.hostId, root.path]);
+function parseDiffArgs(args, cwd) {
+  let scope = "all",
+    base,
+    file,
+    windowId,
+    stop = false;
+  const roots = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (!stop && arg === "--") {
+      stop = true;
+      continue;
+    }
+    if (!stop && ["--scope", "--base", "--file", "--window"].includes(arg)) {
+      const value = args[++i];
+      if (!value || value.includes("\0"))
+        throw new Error(`${arg} requires a value.`);
+      if (arg === "--scope") scope = value;
+      if (arg === "--base") base = value;
+      if (arg === "--file") file = value;
+      if (arg === "--window") windowId = value;
+      continue;
+    }
+    if (!stop && arg.startsWith("-")) throw new Error(`Unknown option: ${arg}`);
+    roots.push(parseRoot(arg, cwd));
+  }
+  if (roots.length !== 1) throw new Error("diff requires one repository path.");
+  if (!["all", "staged", "unstaged", "untracked", "branch"].includes(scope))
+    throw new Error(
+      "Unknown diff scope. Use all, staged, unstaged, untracked or branch.",
+    );
+  if ((scope === "branch") !== Boolean(base))
+    throw new Error(
+      "--base is required for branch diffs and only applies to that scope.",
+    );
+  if (file && (path.posix.isAbsolute(file) || file.split("/").includes("..")))
+    throw new Error("--file must be relative to the repository.");
+  return {
+    operation: "diff",
+    windowId,
+    newWindow: !windowId,
+    roots,
+    diff: { scope, base, file },
+    errors: [],
+    requestId: crypto.randomUUID(),
+  };
+}
 export function parseArgs(args, cwd = process.cwd()) {
+  if (args[0] === "diff") return parseDiffArgs(args.slice(1), cwd);
   let operation = "open",
     windowId,
     workspace,
@@ -228,9 +276,28 @@ export async function main(args) {
     const app = process.env.ISLET_APP_PATH || "/Applications/Islet.app";
     if (process.platform === "darwin") {
       await new Promise((resolve, reject) => {
-        const child = spawn("/usr/bin/open", ["-a", app, "--args", ...args], {
-          stdio: "inherit",
-        });
+        const env = process.env.ISLET_DATA_DIR
+          ? ["--env", `ISLET_DATA_DIR=${dataDir()}`, "-n"]
+          : [];
+        const launchArgs =
+          request.operation === "diff" && request.roots[0].hostId === "local"
+            ? [
+                "diff",
+                "--scope",
+                request.diff.scope,
+                ...(request.diff.base ? ["--base", request.diff.base] : []),
+                ...(request.diff.file ? ["--file", request.diff.file] : []),
+                "--",
+                request.roots[0].path,
+              ]
+            : args;
+        const child = spawn(
+          "/usr/bin/open",
+          ["-a", app, ...env, "--args", ...launchArgs],
+          {
+            stdio: "inherit",
+          },
+        );
         child.on("error", reject);
         child.on("exit", (code) =>
           code === 0
@@ -247,9 +314,17 @@ export async function main(args) {
     throw new Error("Islet is not running. Launch the application first.");
   }
   let choices = registries;
+  if (request.operation === "diff") {
+    choices = choices.filter((r) => r.gitDiffProtocol === 1);
+    if (!choices.length)
+      throw new Error(
+        "The running Islet does not support Git diffs. Quit it and open an updated Islet.",
+      );
+  }
   if (request.windowId) {
+    const candidates = choices;
     choices = [];
-    for (const r of registries) {
+    for (const r of candidates) {
       const windows = await send(r, "windows");
       if (windows.some((w) => w.id === request.windowId)) choices.push(r);
     }

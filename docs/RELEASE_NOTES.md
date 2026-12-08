@@ -1,8 +1,7 @@
-Islet 0.1.13 makes code structure and workspace navigation easier to see.
+Islet 0.1.14 adds a Git changes view for local and SSH repositories.
 
-- Added subtle indentation guides for nested code in light and dark themes.
-- The caller panel appears only for Python and JavaScript/TypeScript files.
-- Find and Replace in Files can search the current file, selected open files, selected roots, a folder, or the entire workspace. The selected scope and the collapsed state of search filters are remembered. Searches of open files include unsaved edits.
-- Added a Project explorer button to show or hide dotfiles and hidden folders, including `.env`, `.git`, and `.venv`. The choice is remembered.
+- Review staged, unstaged, untracked and branch changes. Switch between side-by-side and inline diffs with syntax highlighting, line numbers and change navigation.
+- Open Git review from the Project explorer, MarinaShell, or the command line with `islet diff /path/to/repository`. MarinaShell can open a selected file directly in its staged or unstaged comparison.
+- Open the working copy from a diff or return to your editor. Git review preserves unsaved editor buffers.
 
-Install using the Apple silicon DMG or Check for Updates. macOS 13.5 or newer is required. The preview is ad-hoc signed and **not notarized**; automatic-update archives have independent cryptographic signatures. SSH workspaces may require the matching helper version using Set Up SSH Helper. Source archives and dependency notices accompany the AGPLv3 release.
+Install using the Apple silicon DMG or Check for Updates. The preview requires macOS 13.5 or newer and uses ad-hoc signing. Automatic updates have separate cryptographic signatures. SSH repositories require Git on the remote host and the matching Islet helper, available through Set Up SSH Helper. The release includes AGPLv3 source archives and dependency notices.

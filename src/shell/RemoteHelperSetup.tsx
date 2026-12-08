@@ -16,10 +16,12 @@ export function RemoteHelperSetup({
   hostId,
   onClose,
   onInstalled,
+  upgradeGitDiff = false,
 }: {
   hostId: string;
   onClose: () => void;
   onInstalled: () => Promise<void>;
+  upgradeGitDiff?: boolean;
 }) {
   const [probe, setProbe] = useState<Probe>();
   const [busy, setBusy] = useState(false),
@@ -41,9 +43,10 @@ export function RemoteHelperSetup({
       disposed = true;
     };
   }, [hostId]);
+  const needsInstall = upgradeGitDiff || !probe?.helperInstalled;
   const supported =
     probe &&
-    (probe.helperInstalled ||
+    (!needsInstall ||
       (probe.os === "Linux" &&
         ["x86_64", "aarch64", "arm64"].includes(probe.arch) &&
         probe.writable));
@@ -52,11 +55,12 @@ export function RemoteHelperSetup({
     setBusy(true);
     setError("");
     try {
-      if (!probe.helperInstalled)
+      if (needsInstall)
         await request("remote.setup", {
           hostId,
           approve: true,
           interactive: true,
+          upgradeGitDiff,
         });
       await onInstalled();
       onClose();
@@ -67,20 +71,25 @@ export function RemoteHelperSetup({
     }
   }
   return (
-    <Modal title="Set Up SSH Helper" onClose={onClose}>
+    <Modal
+      title={upgradeGitDiff ? "Upgrade SSH Helper" : "Set Up SSH Helper"}
+      onClose={onClose}
+    >
       <div className="dialog-body">
         <p>
           Islet needs a matching helper on{" "}
           <strong>{probe?.target || hostId.replace(/^ssh:/, "")}</strong> to
-          open its SSH folders.
+          {upgradeGitDiff ? "review Git changes." : "open its SSH folders."}
         </p>
         {checking && <p role="status">Checking the remote helper…</p>}
         {probe && (
           <>
             <p>
-              {probe.helperInstalled
-                ? "The matching helper is installed. You can reconnect now."
-                : `Install the helper for Islet ${probe.version} from this app’s bundled package.`}
+              {upgradeGitDiff
+                ? "Install the bundled helper update to enable Git diffs."
+                : probe.helperInstalled
+                  ? "The matching helper is installed. You can reconnect now."
+                  : `Install the helper for Islet ${probe.version} from this app’s bundled package.`}
             </p>
             <p className="helper-location">
               <strong>Remote location</strong>
@@ -116,9 +125,11 @@ export function RemoteHelperSetup({
           >
             {busy
               ? "Installing…"
-              : probe?.helperInstalled
-                ? "Reconnect"
-                : "Install and Reconnect"}
+              : upgradeGitDiff
+                ? "Upgrade and Reconnect"
+                : probe?.helperInstalled
+                  ? "Reconnect"
+                  : "Install and Reconnect"}
           </button>
         </footer>
       </div>

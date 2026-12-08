@@ -191,6 +191,32 @@ try {
   });
   assert.notEqual(localRoot.id, remoteRoot.id);
   assert.equal(remoteRoot.hostId, config.hostId);
+  const git = (...args) => exec("git", args, { cwd: project });
+  await git("init");
+  await git("config", "user.name", "Islet SSH fixture");
+  await git("config", "user.email", "fixture@example.invalid");
+  await git("config", "commit.gpgsign", "false");
+  await fs.writeFile(path.join(project, "review.txt"), "baseline\n");
+  await git("add", "review.txt");
+  await git("commit", "-m", "Baseline");
+  await fs.writeFile(path.join(project, "review.txt"), "staged value\n");
+  await git("add", "review.txt");
+  await fs.writeFile(path.join(project, "review.txt"), "working value\n");
+  const gitTarget = { hostId: remoteRoot.hostId, path: remoteRoot.path };
+  const changes = await host.request("git.changes", gitTarget);
+  assert.deepEqual(
+    changes.entries.filter(({ path }) => path === "review.txt"),
+    [
+      { scope: "staged", status: "M", path: "review.txt" },
+      { scope: "unstaged", status: "M", path: "review.txt" },
+    ],
+  );
+  const patch = await host.request("git.diff", {
+    ...gitTarget,
+    scope: "unstaged",
+    file: "review.txt",
+  });
+  assert.match(patch.patch, /-staged value\n\+working value/);
   // MarinaShell-generated manifests supply their own IDs and can add a new,
   // unrelated remote folder while this SSH transport is already connected.
   const incomingPath = path.join(temp, "marina incoming folder");
@@ -452,6 +478,7 @@ try {
       "Actual SSH agent/key authentication, askpass unknown-host trust prompt, changed-key rejection",
       "Paths with spaces",
       "Host-separated identical canonical paths",
+      "Read-only Git index and working tree comparisons over the SSH file service",
       "Revision-checked remote atomic save",
       "Mixed-host search and unsaved overlay",
       "Real remote basedpyright session and semantic caller hierarchy",

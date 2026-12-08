@@ -1,6 +1,7 @@
 import { FileJobs } from "./file-jobs.mjs";
 import { RecentProjects } from "./recents.mjs";
 import { Engine, VERSION, errorObject } from "./engine.mjs";
+import { GIT_DIFF_PROTOCOL } from "./git.mjs";
 import { Codespaces, codespaceTransportError } from "./codespaces.mjs";
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
@@ -168,6 +169,11 @@ export class Host {
         ready: true,
         updated: Date.now(),
       });
+      return true;
+    }
+    if (operation === "app.gitReviewTarget") {
+      const existing = this.windows.get(p.windowId);
+      if (existing) existing.gitReviewTarget = p.target;
       return true;
     }
     if (operation === "app.unregisterWindow") {
@@ -534,6 +540,12 @@ export class Host {
       timeout: 180000,
     });
     this.remoteConfigs.set(config.hostId, config);
+    if (
+      p.upgradeGitDiff &&
+      this.connections.get(config.hostId)?.info?.gitDiffProtocol !==
+        GIT_DIFF_PROTOCOL
+    )
+      await this.disconnect(config.hostId);
     return this.connect(config);
   }
   async connect(p) {
@@ -734,6 +746,23 @@ export class Host {
         ),
         { code: "DISCONNECTED", details: { hostId } },
       );
+    if (
+      operation.startsWith("git.") &&
+      channel.info?.gitDiffProtocol !== GIT_DIFF_PROTOCOL
+    ) {
+      const manual = !!this.remoteConfigs.get(hostId)?.helperPath;
+      throw Object.assign(
+        new Error(
+          manual
+            ? "Update the configured Islet SSH helper on this host to review Git changes."
+            : "Upgrade the Islet SSH helper on this host to review Git changes.",
+        ),
+        {
+          code: manual ? "GIT_HELPER_MANUAL_UPGRADE" : "GIT_HELPER_UPGRADE",
+          details: { hostId },
+        },
+      );
+    }
     try {
       return await channel.request(
         operation,
@@ -948,10 +977,27 @@ export class Host {
         code: "WINDOW_NOT_FOUND",
         details: { windows: [...this.windows.values()] },
       });
-    if (p.operation === "open" && !windowId) {
+    if (
+      p.operation === "diff" &&
+      p.newWindow &&
+      !windowId &&
+      p.roots?.length === 1
+    ) {
+      const { hostId, path: repository } = p.roots[0];
+      const matching = [...this.windows.values()].find(
+        (window) =>
+          window.gitReviewTarget?.hostId === hostId &&
+          window.gitReviewTarget?.path === repository,
+      );
+      if (matching) {
+        windowId = matching.id;
+        p = { ...p, newWindow: false };
+      }
+    }
+    if (["open", "diff"].includes(p.operation) && !windowId) {
       windowId = this.windows.has("main")
         ? "main"
-        : [...this.windows.keys()][0];
+        : [...this.windows.keys()][0] || "main";
     }
     if (p.operation === "add") {
       if (windowId && !this.windows.has(windowId))
@@ -990,7 +1036,13 @@ export class Host {
     await fs.mkdir(this.engine.dataDir, { recursive: true, mode: 0o700 });
     const socket = path.join(this.engine.dataDir, `ipc-${process.pid}.sock`);
     const token = crypto.randomBytes(32).toString("hex");
-    this.cliRegistry = { pid: process.pid, socket, token, version: VERSION };
+    this.cliRegistry = {
+      pid: process.pid,
+      socket,
+      token,
+      version: VERSION,
+      gitDiffProtocol: GIT_DIFF_PROTOCOL,
+    };
     this.cliServer = net.createServer((client) => {
       let buffer = "";
       client.on("data", async (d) => {

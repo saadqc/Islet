@@ -293,6 +293,22 @@ async fn host_request(
     if operation == "app.newWindow" {
         return Ok(json!({"windowId":new_window(&app).await?}));
     }
+    if operation == "app.activateWindow" {
+        window.unminimize().map_err(|e| e.to_string())?;
+        window.show().map_err(|e| e.to_string())?;
+        #[cfg(target_os = "macos")]
+        app.run_on_main_thread(|| {
+            if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
+                // Keep activation available on Islet's macOS 13 deployment target.
+                #[allow(deprecated)]
+                objc2_app_kit::NSApplication::sharedApplication(mtm)
+                    .activateIgnoringOtherApps(true);
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        window.set_focus().map_err(|e| e.to_string())?;
+        return Ok(json!(true));
+    }
     let update_menu = matches!(
         operation.as_str(),
         "recents.record" | "recents.list" | "app.registerWindow"

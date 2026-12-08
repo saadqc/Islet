@@ -95,6 +95,8 @@ import { attachWorkspaceRoot, mergeManifestRoots } from "./workspaces/roots";
 import { windowTitle, type RecentProject } from "./workspaces/recents";
 import { UpdateDialog, UpdateSettings, useUpdates } from "./updates/Updates";
 import { restartBlocked, updateLabel } from "./updates/client";
+import type { GitReviewTarget } from "./git/GitReview";
+const GitReview = lazy(() => import("./git/GitReview"));
 const documents = new DocumentStore(),
   transactions = new TransactionService(documents),
   languages = new LanguageManager(),
@@ -172,6 +174,9 @@ export default function App() {
   const recoveryKey = useRef("recovery:" + crypto.randomUUID());
   const handledRequests = useRef(new Set<string>());
   const [setupHost, setSetupHost] = useState("");
+  const [gitReview, setGitReview] = useState<
+    GitReviewTarget & { id: string }
+  >();
   const remoteReconnects = useRef(new Map<string, Promise<void>>());
   const [referenceIndex, setReferenceIndex] = useState(-1);
   const recentTabs = useRef<string[]>([]);
@@ -436,6 +441,13 @@ export default function App() {
   useEffect(() => {
     if (ready) void request("settings.save", { value: settings }).catch(fail);
   }, [settings, ready]);
+  useEffect(() => {
+    if (ready)
+      void request("app.gitReviewTarget", {
+        windowId: windowId.current,
+        target: gitReview && { hostId: gitReview.hostId, path: gitReview.path },
+      }).catch(() => {});
+  }, [gitReview, ready]);
   useEffect(() => {
     if (!(window as any).__TAURI_INTERNALS__) return;
     let off: (() => void) | undefined;
@@ -879,6 +891,28 @@ export default function App() {
       });
       return;
     }
+    if (
+      (window as any).__TAURI_INTERNALS__ &&
+      ["open", "diff"].includes(req.operation)
+    )
+      void request("app.activateWindow").catch(fail);
+    if (req.operation === "diff") {
+      const root = req.roots?.[0];
+      if (!root || !req.diff)
+        throw Error("Choose a Git repository to compare.");
+      const opened = await addRoot(root.path, root.hostId, root);
+      if (opened) {
+        setMenu(null);
+        setGitReview({
+          ...req.diff,
+          id: req.requestId || crypto.randomUUID(),
+          hostId: opened.hostId,
+          path: opened.path,
+        });
+      }
+      return;
+    }
+    setGitReview(undefined);
     if (req.recoveryKey) {
       if (roots.length || documents.documents.size)
         throw Error("Recover this workspace in a new window.");
@@ -1633,6 +1667,7 @@ export default function App() {
     const custom = (event: KeyboardEvent) => {
       if (
         event.defaultPrevented ||
+        gitReview ||
         modal ||
         updates.frozenRef.current ||
         (event.target instanceof Element &&
@@ -1754,6 +1789,7 @@ export default function App() {
   }, [
     settings.shortcuts,
     settings.keymap,
+    gitReview,
     modal,
     doc,
     roots,
@@ -1804,6 +1840,10 @@ export default function App() {
   useNativeMenu(
     (id) => {
       if (updates.frozenRef.current || modal) return;
+      if (gitReview) {
+        if (!["openFile", "openFolder", "closeWindow"].includes(id)) return;
+        if (id !== "closeWindow") setGitReview(undefined);
+      }
       if (id === "checkUpdates") {
         updates.check();
         return;
@@ -1845,9 +1885,29 @@ export default function App() {
   const statuses = [...languages.sessions.values()];
   return (
     <div
-      className={`app ${dark ? "dark" : "light"} ${settings.compact ? "compact" : ""}`}
+      className={`app ${dark ? "dark" : "light"} ${settings.compact ? "compact" : ""}${gitReview ? " git-review-open" : ""}`}
       style={{ "--ui-scale": settings.uiScale } as React.CSSProperties}
     >
+      {gitReview && (
+        <Suspense
+          fallback={<div className="welcome">Opening Git changes…</div>}
+        >
+          <GitReview
+            key={gitReview.id}
+            target={gitReview}
+            clientId={languages.clientId}
+            onBack={() => setGitReview(undefined)}
+            onOpen={(path) => {
+              setGitReview(undefined);
+              void open(gitReview.hostId, path);
+            }}
+            onUpgrade={() => {
+              setSetupHost(gitReview.hostId);
+              setModal("remote-helper");
+            }}
+          />
+        </Suspense>
+      )}
       {switcher.length > 0 && (
         <div
           className="tab-switcher"
@@ -2135,6 +2195,16 @@ export default function App() {
                     },
                     ...(folder
                       ? [
+                          {
+                            label: "Review Git Changes",
+                            action: () =>
+                              setGitReview({
+                                id: crypto.randomUUID(),
+                                hostId: root.hostId,
+                                path,
+                                scope: "all",
+                              }),
+                          },
                           {
                             label: "Find in Files…",
                             action: () => search(false, { root, path }),
@@ -3322,12 +3392,20 @@ export default function App() {
         <RemoteHelperSetup
           key={setupHost}
           hostId={setupHost}
+          upgradeGitDiff={gitReview?.hostId === setupHost}
           onClose={() =>
             setModal((current) =>
               current === "remote-helper" ? null : current,
             )
           }
-          onInstalled={() => reconnectHost(setupHost, true)}
+          onInstalled={async () => {
+            await reconnectHost(setupHost, true);
+            setGitReview((review) =>
+              review?.hostId === setupHost
+                ? { ...review, id: crypto.randomUUID() }
+                : review,
+            );
+          }}
         />
       )}
       {modal === "close-window" && (

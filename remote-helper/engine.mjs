@@ -1,4 +1,5 @@
 import { Transfers } from "./transfers.mjs";
+import { GIT_DIFF_PROTOCOL, gitChanges, gitPatch, gitRoot } from "./git.mjs";
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
 import path from "node:path";
@@ -8,7 +9,7 @@ import { Worker } from "node:worker_threads";
 import { spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
-export const VERSION = "0.1.13";
+export const VERSION = "0.1.14";
 const hash = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
 const binaryWorkbook = (file) => /\.(?:xls|xlsx|docx)$/i.test(file);
 function workbookBytes(text) {
@@ -151,6 +152,7 @@ export class Engine {
         return {
           version: VERSION,
           fileProtocol: 1,
+          gitDiffProtocol: GIT_DIFF_PROTOCOL,
           platform: process.platform,
           arch: process.arch,
           node: process.version,
@@ -159,6 +161,28 @@ export class Engine {
         };
       case "fs.authorize":
         return this.authorizeFile(p);
+      case "git.changes":
+      case "git.diff": {
+        const clientId = p.clientId || "default";
+        const roots = [...this.roots.values()].filter((root) =>
+          this.rootOwners.get(root.id)?.has(clientId),
+        );
+        const directory = await this.canonical(p.path);
+        if (!roots.some((root) => inside(directory, root.path)))
+          fail(
+            "OUTSIDE_WORKSPACE",
+            "Add the repository to this workspace first.",
+          );
+        const repository = await gitRoot(directory);
+        if (!roots.some((root) => inside(repository, root.path)))
+          fail(
+            "OUTSIDE_WORKSPACE",
+            "Open the top-level Git repository folder to review changes.",
+          );
+        return operation === "git.changes"
+          ? gitChanges(repository, p)
+          : gitPatch(repository, p);
+      }
       case "root.open":
         return this.openRoot(p);
       case "root.remove":
